@@ -177,6 +177,33 @@ extension KeyboardShortcuts.Name {
     }
 }
 
+/// An app with its own show/hide key. Add a line to `all` for each one.
+struct AppHotkey {
+    /// Used to store the binding; letters and dashes only, no dots
+    let name: String
+    let bundleID: String
+    let key: KeyboardShortcuts.Shortcut
+
+    @MainActor static let all: [AppHotkey] = [
+        AppHotkey(name: "discord", bundleID: "com.hnc.Discord", key: .init(.d, modifiers: [.option])),
+    ]
+
+    /// Hides the app when it is in front, otherwise opens it. Opening works
+    /// like a Dock click, so an app whose window was closed gets it back.
+    @MainActor func toggle() {
+        let workspace = NSWorkspace.shared
+        if let front = workspace.frontmostApplication, front.bundleIdentifier == bundleID, !front.isHidden {
+            front.hide()
+            return
+        }
+        guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else {
+            NSLog("AppHotkey: %@ is not installed", bundleID)
+            return
+        }
+        workspace.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    }
+}
+
 /// Routes recorded global hotkeys through the shared switching backends.
 /// Relative and locally numbered jumps match the scripting surfaces; globally
 /// numbered jumps can additionally cross display boundaries.
@@ -377,6 +404,15 @@ final class HotkeyCenter {
                 }
             }
         }
+        for app in AppHotkey.all {
+            let name = KeyboardShortcuts.Name("toggleApp-\(app.name)")
+            KeyboardShortcuts.setShortcut(app.key, for: name)
+            KeyboardShortcuts.onKeyDown(for: name) {
+                Task { @MainActor in
+                    app.toggle()
+                }
+            }
+        }
         observeFullscreenTargets()
     }
 
@@ -462,6 +498,13 @@ final class HotkeyCenter {
     /// leaving one recorded.
     private func switchTo(number: Int) {
         guard ensureAccessibility() else {
+            return
+        }
+        // Pressing the current Desktop's own shortcut goes back to the last one
+        let isOnDesktop = appState.allSpaceEntries
+            .first { $0.id == appState.currentSpaceID }?.regularIndex != nil
+        if isOnDesktop, appState.currentSpaceDisplayNumber == number {
+            switchToPrevious()
             return
         }
         SpaceSwitcher.switchToDesktop(number: number, local: store.localSpaceNumbers)

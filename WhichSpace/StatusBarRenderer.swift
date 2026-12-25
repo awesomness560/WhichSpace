@@ -66,6 +66,7 @@ final class StatusBarRenderer {
     /// (non-store) defaults changes are handled by AppDelegate's Defaults observer,
     /// which calls `invalidateIconCache()`.
     private struct IconCacheKey: Equatable {
+        let allDesktopsOwners: [pid_t]
         let allDisplaysSpaceInfo: [DisplaySpaceInfo]
         let allSpaceEntries: [SpaceEntry]
         let currentDisplayID: String?
@@ -74,6 +75,7 @@ final class StatusBarRenderer {
         let fullscreenOwners: [Int: [pid_t]]
         let isDarkMode: Bool
         let isMenuBarDark: Bool
+        let menuBarOwners: [Int: [pid_t]]
         let shrinkLevel: IconShrinkLevel
         let spacesWithWindows: Set<Int>
         let storeMutationCount: Int
@@ -91,12 +93,31 @@ final class StatusBarRenderer {
     /// resolve to nil: a menu bar app's transient panels can pass the window
     /// filter, but the app itself does not live on the Space.
     var appIconResolver: (pid_t) -> NSImage? = { pid in
-        guard let app = NSRunningApplication(processIdentifier: pid),
-              app.activationPolicy == .regular
-        else {
+        guard let app = StatusBarRenderer.regularApp(for: pid) else {
             return nil
         }
         return StatusBarRenderer.pickerAppIcon(for: app)
+    }
+
+    /// The Dock app behind a window. Some apps, such as Steam, draw their
+    /// windows from a helper process whose bundle ID extends the main app's
+    /// (com.valvesoftware.steam.helper), so a helper resolves to that app.
+    private static func regularApp(for pid: pid_t) -> NSRunningApplication? {
+        guard let app = NSRunningApplication(processIdentifier: pid) else {
+            return nil
+        }
+        if app.activationPolicy == .regular {
+            return app
+        }
+        guard let helperID = app.bundleIdentifier else {
+            return nil
+        }
+        return NSWorkspace.shared.runningApplications.first { candidate in
+            guard candidate.activationPolicy == .regular, let mainID = candidate.bundleIdentifier else {
+                return false
+            }
+            return helperID.hasPrefix(mainID + ".")
+        }
     }
 
     /// Original fullscreen artwork, independently injectable from the
@@ -169,6 +190,13 @@ final class StatusBarRenderer {
     private var cachedSpacesWithWindowsPopulated = false
     private var cachedSpacesWithWindowsSpaceIDs: [Int] = []
     private var cachedSpacesWithWindowsTime: Date = .distantPast
+
+    /// Apps with windows on each Space, drawn beside its number in the menu bar.
+    private var menuBarOwners: [Int: [pid_t]] = [:]
+    /// Apps set to All Desktops, drawn only on the Space you are on.
+    private var allDesktopsOwners: [pid_t] = []
+    private var menuBarOwnersTask: Task<Void, Never>?
+    private var menuBarOwnersNeedRescan = false
 
     // MARK: - Icon Cache
 
@@ -454,6 +482,7 @@ final class StatusBarRenderer {
             fullscreenArtwork = fullscreenArtwork.filter { live.contains($0.key) }
         }
         invalidateIconCache()
+        refreshMenuBarOwners()
     }
 
     /// Invalidates only the icon cache (call when preferences change)
@@ -468,16 +497,159 @@ final class StatusBarRenderer {
     /// cache. Used when a trigger fired but the space state is unchanged -
     /// the window layout may still have moved between spaces.
     func refreshSpacesWithWindows() {
+        refreshMenuBarOwners()
         guard store.hideEmptySpaces, cachedSpacesWithWindowsPopulated else {
             return
         }
         scheduleBackgroundWindowScan(forSpaceIDs: cachedSpacesWithWindowsSpaceIDs)
     }
 
+    // MARK: - Menu Bar App Icons
+
+    /// How many app icons to draw beside each Space. Follows the App Icons
+    /// setting of the click menu, so 0 there turns these off as well.
+    private var menuBarAppIconLimit: Int {
+        showAllSpaces || showAllDisplays ? store.spacePickerMaxAppIcons : 0
+    }
+
+    /// Shows fewer icons as the menu bar runs out of room, then none.
+    private func menuBarAppIconLimit(at level: IconShrinkLevel) -> Int {
+        switch level {
+        case .full: menuBarAppIconLimit
+        case .tight: min(menuBarAppIconLimit, 3)
+        case .small: min(menuBarAppIconLimit, 1)
+        default: 0
+        }
+    }
+
+    /// Looks up which apps are on each Space in the background, one scan at a
+    /// time, and redraws only when the answer changed.
+    private func refreshMenuBarOwners() {
+        guard menuBarAppIconLimit > 0 else {
+            menuBarOwners = [:]
+            allDesktopsOwners = []
+            return
+        }
+        guard menuBarOwnersTask == nil else {
+            menuBarOwnersNeedRescan = true
+            return
+        }
+        let spaceIDs = appState.allDisplaysSpaceInfo.flatMap(\.entries)
+            .filter { $0.regularIndex != nil }
+            .map(\.id)
+        let provider = displaySpaceProvider
+        menuBarOwnersTask = Task { [weak self] in
+            let (scanned, everywhere) = await Task.detached { () -> ([Int: [pid_t]], [pid_t]) in
+                // Sorted so icons keep their place when focus changes
+                let scanned = provider.windowOwnerPIDs(forSpaceIDs: spaceIDs).mapValues { $0.sorted() }
+                // Asking about several Spaces leaves out windows that are on all
+                // of them, asking about one does not: the extras are those apps
+                guard let anySpace = spaceIDs.first, spaceIDs.count > 1 else {
+                    return (scanned, [pid_t]())
+                }
+                let onOneSpace = provider.windowOwnerPIDs(forSpaceIDs: [anySpace])[anySpace] ?? []
+                let ownWindows = Set(scanned[anySpace] ?? [])
+                return (scanned, onOneSpace.filter { !ownWindows.contains($0) }.sorted())
+            }.value
+            guard let self else {
+                return
+            }
+            menuBarOwnersTask = nil
+            // A hidden app has nothing on screen, so it leaves the bar
+            let owners = scanned.mapValues { pids in
+                pids.filter { Self.regularApp(for: $0)?.isHidden != true }
+            }
+            let visibleEverywhere = everywhere.filter { Self.regularApp(for: $0)?.isHidden != true }
+            if owners != menuBarOwners || visibleEverywhere != allDesktopsOwners {
+                menuBarOwners = owners
+                allDesktopsOwners = visibleEverywhere
+                invalidateIconCache()
+                onIconNeedsUpdate?()
+            }
+            if menuBarOwnersNeedRescan {
+                menuBarOwnersNeedRescan = false
+                refreshMenuBarOwners()
+            }
+        }
+    }
+
+    /// Look of one Space's pill: its number, then its apps, all inside.
+    private enum PillLayout {
+        static let height = 20.0
+        static let cornerRadius = 6.0
+        /// Empty space between one pill and the next
+        static let pillGap = 6.0
+        static let appIconSide = 15.0
+        /// Extra room between the number and the first app
+        static let numberGap = 0.0
+        static let appIconGap = 4.0
+        /// Room between the last app and the pill's right edge
+        static let trailingPadding = 6.0
+        static let activeOpacity = 0.35
+        static let inactiveOpacity = 0.12
+    }
+
+    private func menuBarAppIcons(for slot: ResolvedSlot, limit: Int) -> [NSImage] {
+        // All Desktops apps follow you, so they join the current Space's own
+        // apps. They never appear over a full-screen app.
+        let followers = slot.isActive && !slot.isFullscreen ? allDesktopsOwners : []
+        // An app and its helper can both own windows here; show it once
+        var seen = Set<pid_t>()
+        let owners = ((menuBarOwners[slot.spaceID] ?? []) + followers).filter { pid in
+            seen.insert(Self.regularApp(for: pid)?.processIdentifier ?? pid).inserted
+        }
+        return Self.capped(owners.compactMap(appIconResolver), limit: limit).shown
+    }
+
+    /// Draws one Space as a pill with its number and apps inside. Drawing and
+    /// click areas both use the image width, so clicks still land correctly.
+    private func pill(for spec: IconSpec, slot: ResolvedSlot, appIcons: [NSImage], isLast: Bool) -> NSImage {
+        let tone: NSColor = spec.darkMode ? .white : .black
+        // A color picked in Settings fills the pill
+        let fill = spec.colors?.background
+            ?? tone.withAlphaComponent(slot.isActive ? PillLayout.activeOpacity : PillLayout.inactiveOpacity)
+
+        // The pill replaces the box usually drawn around the number
+        var numberSpec = spec
+        numberSpec.style = .transparent
+        if spec.colors == nil, slot.isActive {
+            numberSpec.colors = SpaceColors(foreground: tone, background: .clear)
+        }
+        let number = render(numberSpec)
+
+        let side = PillLayout.appIconSide
+        let count = Double(appIcons.count)
+        let appsWidth = appIcons.isEmpty
+            ? 0
+            : PillLayout.numberGap + count * side + (count - 1) * PillLayout.appIconGap + PillLayout.trailingPadding
+        let pillWidth = Double(number.size.width) + appsWidth
+        let height = Layout.statusItemHeight
+        let size = NSSize(width: pillWidth + (isLast ? 0 : PillLayout.pillGap), height: height)
+        return Self.drawDeferred(size: size) {
+            let pillRect = NSRect(
+                x: 0, y: (height - PillLayout.height) / 2, width: pillWidth, height: PillLayout.height
+            )
+            fill.setFill()
+            NSBezierPath(
+                roundedRect: pillRect, xRadius: PillLayout.cornerRadius, yRadius: PillLayout.cornerRadius
+            ).fill()
+            number.draw(in: NSRect(
+                x: 0, y: (height - Double(number.size.height)) / 2,
+                width: Double(number.size.width), height: Double(number.size.height)
+            ))
+            var xOffset = Double(number.size.width) + PillLayout.numberGap
+            for appIcon in appIcons {
+                appIcon.draw(in: NSRect(x: xOffset, y: (height - side) / 2, width: side, height: side))
+                xOffset += side + PillLayout.appIconGap
+            }
+        }
+    }
+
     // MARK: - Icon Cache Helpers
 
     private func buildIconCacheKey(level: IconShrinkLevel) -> IconCacheKey {
         IconCacheKey(
+            allDesktopsOwners: allDesktopsOwners,
             allDisplaysSpaceInfo: appState.allDisplaysSpaceInfo,
             allSpaceEntries: appState.allSpaceEntries,
             currentDisplayID: appState.currentDisplayID,
@@ -486,6 +658,7 @@ final class StatusBarRenderer {
             fullscreenOwners: fullscreenOwners(),
             isDarkMode: appState.darkModeEnabled,
             isMenuBarDark: appState.menuBarDarkModeEnabled,
+            menuBarOwners: menuBarOwners,
             shrinkLevel: level,
             spacesWithWindows: cachedSpacesWithWindows,
             storeMutationCount: store.mutationCount
@@ -619,7 +792,9 @@ final class StatusBarRenderer {
             [resolveDisplaySlots(on: display, includeHidden: includeHidden, level: level)],
             darkMode: darkMode,
             level: level,
-            nativeTint: nativeTint
+            nativeTint: nativeTint,
+            // The click menu lists its app icons itself
+            showsAppIcons: !includeHidden
         ).flatMap(\.self)
     }
 
@@ -643,7 +818,8 @@ final class StatusBarRenderer {
         _ groups: [[ResolvedSlot]],
         darkMode: Bool,
         level: IconShrinkLevel,
-        nativeTint: Bool
+        nativeTint: Bool,
+        showsAppIcons: Bool = true
     ) -> [[RenderedSlotIcon]] {
         let specs = groups.map { slots in
             let labels = slots.first.map { fetchLabels(displayID: $0.displayID) } ?? [:]
@@ -660,12 +836,24 @@ final class StatusBarRenderer {
                 )
             }
         }
+        let appIconLimit = showsAppIcons ? menuBarAppIconLimit(at: level) : 0
+        // A tinted image is drawn in one color, which would flatten app icons
         let useTint = nativeTint
+            && appIconLimit == 0
             && (groups.count < 2 || store.separatorStyle == .blank || store.separatorColor == nil)
             && specs.joined().allSatisfy(\.supportsNativeTint)
         return zip(groups, specs).map { slots, specs in
-            zip(slots, specs).map { slot, spec in
-                RenderedSlotIcon(slot: slot, icon: render(spec, nativeTint: useTint))
+            zip(slots, specs).enumerated().map { index, item in
+                let (slot, spec) = item
+                guard appIconLimit > 0 else {
+                    return RenderedSlotIcon(slot: slot, icon: render(spec, nativeTint: useTint))
+                }
+                return RenderedSlotIcon(slot: slot, icon: pill(
+                    for: spec,
+                    slot: slot,
+                    appIcons: menuBarAppIcons(for: slot, limit: appIconLimit),
+                    isLast: index == slots.count - 1
+                ))
             }
         }
     }
@@ -684,7 +872,8 @@ final class StatusBarRenderer {
 
         let totalWidth = renderedIcons.reduce(0) { $0 + $1.icon.size.width }
         let imageSize = NSSize(width: totalWidth, height: Layout.statusItemHeight)
-        let inactiveAlpha = store.inactiveSpaceOpacity / 100
+        // Pills dim their own background, so app icons stay at full strength
+        let inactiveAlpha = menuBarAppIconLimit(at: level) > 0 ? 1.0 : store.inactiveSpaceOpacity / 100
         let image = Self.drawDeferred(size: imageSize) {
             var xOffset: Double = 0
             for rendered in renderedIcons {
@@ -732,7 +921,8 @@ final class StatusBarRenderer {
         let totalWidth = totalSpacesWidth + Double(separatorCount) * Layout.displaySeparatorWidth
 
         let imageSize = NSSize(width: totalWidth, height: Layout.statusItemHeight)
-        let inactiveAlpha = store.inactiveSpaceOpacity / 100
+        // Pills dim their own background, so app icons stay at full strength
+        let inactiveAlpha = menuBarAppIconLimit(at: level) > 0 ? 1.0 : store.inactiveSpaceOpacity / 100
         let isTemplate = renderedDisplays.flatMap(\.self).allSatisfy(\.icon.isTemplate)
         let separatorColor = isTemplate ? NSColor.black.withAlphaComponent(0.6)
             : store.separatorColor ?? IconColors.defaultSeparator(darkMode: darkMode)
@@ -774,9 +964,9 @@ final class StatusBarRenderer {
     /// before any drawing happens.
     private struct IconSpec {
         let text: String
-        let colors: SpaceColors?
+        var colors: SpaceColors?
         let font: NSFont?
-        let style: IconStyle
+        var style: IconStyle
         let symbol: String?
         let skinTone: SkinTone
         let badge: SpaceBadge?

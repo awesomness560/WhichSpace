@@ -520,6 +520,15 @@ final class AppState {
             }
         })
 
+        // Hiding or showing an app changes which icons the menu bar draws
+        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
+            notificationTasks.append(Task { [weak self] in
+                for await _ in workspace.notificationCenter.notifications(named: name) {
+                    self?.handleSpaceUpdate(.windowMembership)
+                }
+            })
+        }
+
         notificationTasks.append(Task { [weak self] in
             for await _ in NotificationCenter.default
                 .notifications(named: NSApplication.didChangeScreenParametersNotification)
